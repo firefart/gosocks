@@ -6,14 +6,23 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"time"
 )
 
+// ErrIdleTimeout is returned by the copy methods of the DefaultHandler if there
+// was no traffic for the duration of the timeout. The proxy does not log it as
+// an error, so custom handlers can also return it.
+var ErrIdleTimeout = errors.New("idle timeout")
+
 // DefaultHandler is the default socks5 implementation
 type DefaultHandler struct {
-	// Timeout defines the connect timeout to the destination
+	// Timeout defines the connect timeout to the destination and the time after
+	// which an established connection without any traffic is closed. Zero means
+	// no timeout.
 	Timeout time.Duration
-	Log     Logger
+	// Log is optional
+	Log Logger
 }
 
 // Init is the default socks5 implementation
@@ -40,72 +49,78 @@ type writeDeadline interface {
 
 // ReadFromClient is the default socks5 implementation
 func (s DefaultHandler) ReadFromClient(ctx context.Context, client io.ReadCloser, remote io.WriteCloser) error {
-	timeOut := time.Now().Add(s.Timeout)
-
-	ctx, cancel := context.WithDeadline(ctx, timeOut)
-	defer cancel()
-
-	if c, ok := remote.(writeDeadline); ok {
-		if err := c.SetWriteDeadline(timeOut); err != nil {
-			return fmt.Errorf("could not set write deadline on remote: %v", err)
-		}
+	if err := s.copyData(ctx, remote, client, "remote"); err != nil {
+		return fmt.Errorf("ReadFromClient: %w", err)
 	}
-
-	if c, ok := client.(readDeadline); ok {
-		if err := c.SetReadDeadline(timeOut); err != nil {
-			return fmt.Errorf("could not set read deadline on client: %v", err)
-		}
-	}
-
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		default:
-			i, err := io.CopyN(remote, client, bufferSize)
-			if errors.Is(err, io.EOF) {
-				return nil
-			} else if err != nil {
-				return fmt.Errorf("ReadFromClient: %w", err)
-			}
-			s.Log.Debugf("[socks] wrote %d bytes to remote", i)
-		}
-	}
+	return nil
 }
 
 // ReadFromRemote is the default socks5 implementation
 func (s DefaultHandler) ReadFromRemote(ctx context.Context, remote io.ReadCloser, client io.WriteCloser) error {
-	timeOut := time.Now().Add(s.Timeout)
+	if err := s.copyData(ctx, client, remote, "client"); err != nil {
+		return fmt.Errorf("ReadFromRemote: %w", err)
+	}
+	return nil
+}
 
-	ctx, cancel := context.WithDeadline(ctx, timeOut)
-	defer cancel()
-
-	if c, ok := client.(writeDeadline); ok {
-		if err := c.SetWriteDeadline(timeOut); err != nil {
-			return fmt.Errorf("could not set write deadline on client: %v", err)
-		}
+// copyData copies from src to dst until EOF, an error, or until there was no
+// traffic for the duration of the timeout.
+func (s DefaultHandler) copyData(ctx context.Context, dst io.Writer, src io.Reader, dstName string) error {
+	if err := s.extendDeadlines(src, dst); err != nil {
+		return err
 	}
 
-	if c, ok := remote.(readDeadline); ok {
-		if err := c.SetReadDeadline(timeOut); err != nil {
-			return fmt.Errorf("could not set read deadline on remote: %v", err)
-		}
-	}
-
+	buf := make([]byte, bufferSize)
 	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		default:
-			i, err := io.CopyN(client, remote, bufferSize)
-			if errors.Is(err, io.EOF) {
-				return nil
-			} else if err != nil {
-				return fmt.Errorf("ReadFromRemote: %w", err)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		n, readErr := src.Read(buf)
+		if n > 0 {
+			// Errors are ignored here: if the connection is broken the next
+			// read or write reports it.
+			_ = s.extendDeadlines(src, dst)
+			if _, err := dst.Write(buf[:n]); err != nil {
+				return err
 			}
-			s.Log.Debugf("[socks] wrote %d bytes to client", i)
+			_ = s.extendDeadlines(src, dst)
+			if s.Log != nil {
+				s.Log.Debugf("[socks] wrote %d bytes to %s", n, dstName)
+			}
+		}
+		if errors.Is(readErr, io.EOF) {
+			return nil
+		}
+		if errors.Is(readErr, os.ErrDeadlineExceeded) {
+			return ErrIdleTimeout
+		}
+		if readErr != nil {
+			return readErr
 		}
 	}
+}
+
+// extendDeadlines sets the read and the write deadlines on both connections.
+// The opposite copy direction uses the same connections, so traffic in one
+// direction also keeps an idle opposite direction alive.
+func (s DefaultHandler) extendDeadlines(conns ...any) error {
+	if s.Timeout <= 0 {
+		return nil
+	}
+	deadline := time.Now().Add(s.Timeout)
+	for _, conn := range conns {
+		if c, ok := conn.(readDeadline); ok {
+			if err := c.SetReadDeadline(deadline); err != nil {
+				return fmt.Errorf("could not set read deadline: %w", err)
+			}
+		}
+		if c, ok := conn.(writeDeadline); ok {
+			if err := c.SetWriteDeadline(deadline); err != nil {
+				return fmt.Errorf("could not set write deadline: %w", err)
+			}
+		}
+	}
+	return nil
 }
 
 // Close is the default socks5 implementation

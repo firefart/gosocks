@@ -2,8 +2,58 @@ package socks
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
+	"io"
 )
+
+// readMore reads exactly n bytes and appends them to buf
+func readMore(r io.Reader, buf []byte, n int) ([]byte, error) {
+	ret := make([]byte, len(buf)+n)
+	copy(ret, buf)
+	if _, err := io.ReadFull(r, ret[len(buf):]); err != nil {
+		return nil, err
+	}
+	return ret, nil
+}
+
+// readHeader reads exactly one header (version, number of methods, methods).
+// The content is validated by parseHeader.
+func readHeader(r io.Reader) ([]byte, error) {
+	buf, err := readMore(r, nil, 2)
+	if err != nil {
+		return nil, err
+	}
+	if v := Version(buf[0]); v != Version4 && v != Version5 {
+		// not a socks client, so the length can not be trusted
+		return buf, nil
+	}
+	return readMore(r, buf, int(buf[1]))
+}
+
+// readRequest reads exactly one request, so data the client sends right after
+// it stays in the connection. The content is validated by parseRequest.
+func readRequest(r io.Reader) ([]byte, error) {
+	buf, err := readMore(r, nil, 4)
+	if err != nil {
+		return nil, err
+	}
+	switch RequestAddressType(buf[3]) {
+	case RequestAddressTypeIPv4:
+		return readMore(r, buf, 4+2)
+	case RequestAddressTypeIPv6:
+		return readMore(r, buf, 16+2)
+	case RequestAddressTypeDomainname:
+		buf, err = readMore(r, buf, 1)
+		if err != nil {
+			return nil, err
+		}
+		return readMore(r, buf, int(buf[4])+2)
+	default:
+		// unknown length
+		return buf, nil
+	}
+}
 
 /*
 	+----+-----+-------+------+----------+----------+
@@ -50,7 +100,7 @@ the address is a version-6 IP address, with a length of 16 octets.
 */
 func parseRequest(buf []byte) (*Request, *Error) {
 	r := &Request{}
-	if len(buf) < 7 {
+	if len(buf) < 4 {
 		return nil, NewError(RequestReplyConnectionRefused, fmt.Errorf("invalid request header length (%d)", len(buf)))
 	}
 	version := buf[0]
@@ -87,15 +137,32 @@ func parseRequest(buf []byte) (*Request, *Error) {
 
 	switch r.AddressType {
 	case RequestAddressTypeIPv4:
+		if len(buf) < 10 {
+			return nil, NewError(RequestReplyGeneralFailure, fmt.Errorf("invalid IPv4 request length (%d)", len(buf)))
+		}
 		r.DestinationAddress = buf[4:8]
 		p := buf[8:10]
 		r.DestinationPort = binary.BigEndian.Uint16(p)
 	case RequestAddressTypeIPv6:
+		if len(buf) < 22 {
+			return nil, NewError(RequestReplyGeneralFailure, fmt.Errorf("invalid IPv6 request length (%d)", len(buf)))
+		}
 		r.DestinationAddress = buf[4:20]
 		p := buf[20:22]
 		r.DestinationPort = binary.BigEndian.Uint16(p)
 	case RequestAddressTypeDomainname:
-		addrLen := buf[4]
+		if len(buf) < 5 {
+			return nil, NewError(RequestReplyGeneralFailure, fmt.Errorf("invalid domain request length (%d)", len(buf)))
+		}
+		// use int as the offsets below can overflow a byte
+		addrLen := int(buf[4])
+		if addrLen == 0 {
+			// would be dialed as localhost
+			return nil, NewError(RequestReplyGeneralFailure, errors.New("empty domain name"))
+		}
+		if len(buf) < 5+addrLen+2 {
+			return nil, NewError(RequestReplyGeneralFailure, fmt.Errorf("invalid domain request length (%d)", len(buf)))
+		}
 		r.DestinationAddress = buf[5 : 5+addrLen]
 		p := buf[5+addrLen : 5+addrLen+2]
 		r.DestinationPort = binary.BigEndian.Uint16(p)
@@ -108,7 +175,7 @@ func parseRequest(buf []byte) (*Request, *Error) {
 
 func parseHeader(buf []byte) (Header, error) {
 	h := Header{}
-	if len(buf) < 3 {
+	if len(buf) < 2 {
 		return h, fmt.Errorf("invalid socks header")
 	}
 	version := buf[0]
@@ -125,9 +192,6 @@ func parseHeader(buf []byte) (Header, error) {
 		return h, fmt.Errorf("invalid socks header")
 	}
 	h.Methods = make([]byte, numMethods)
-	for i := 0; i < int(numMethods); i++ {
-		meth := buf[2+i]
-		h.Methods = append(h.Methods, meth)
-	}
+	copy(h.Methods, buf[2:])
 	return h, nil
 }

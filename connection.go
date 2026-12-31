@@ -7,33 +7,24 @@ import (
 	"time"
 )
 
-// connectionRead reads all data from a connection
-func connectionRead(ctx context.Context, conn io.ReadCloser, timeout time.Duration) ([]byte, error) {
-	var ret []byte
-
+// connectionRead reads a single message from a connection using the supplied
+// read function
+func connectionRead(ctx context.Context, conn io.Reader, timeout time.Duration, read func(io.Reader) ([]byte, error)) ([]byte, error) {
 	ctxTimeout, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	readDone := make(chan bool, 1)
+	// The channels are buffered and must not be closed: after a timeout the
+	// goroutine is still running and sends its result once conn is closed.
+	readDone := make(chan []byte, 1)
 	errChannel := make(chan error, 1)
-	defer close(readDone)
-	defer close(errChannel)
 
 	go func() {
-		bufLen := 1024
-		for {
-			buf := make([]byte, bufLen)
-			i, err := conn.Read(buf)
-			if err != nil {
-				errChannel <- err
-				return
-			}
-			ret = append(ret, buf[:i]...)
-			if i < bufLen {
-				readDone <- true
-				return
-			}
+		ret, err := read(conn)
+		if err != nil {
+			errChannel <- err
+			return
 		}
+		readDone <- ret
 	}()
 
 	select {
@@ -41,7 +32,7 @@ func connectionRead(ctx context.Context, conn io.ReadCloser, timeout time.Durati
 		return nil, fmt.Errorf("timeout when reading on connection")
 	case err := <-errChannel:
 		return nil, err
-	case <-readDone:
+	case ret := <-readDone:
 		return ret, nil
 	}
 }
@@ -51,27 +42,25 @@ func connectionWrite(ctx context.Context, conn io.WriteCloser, data []byte, time
 	ctxTimeout, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
+	// The channels are buffered and must not be closed: after a timeout the
+	// goroutine is still running and sends its result once conn is closed.
 	writeDone := make(chan bool, 1)
 	errChannel := make(chan error, 1)
-	defer close(writeDone)
-	defer close(errChannel)
 
 	go func() {
-		toWriteLeft := len(data)
-		written := 0
-		var err error
-		for {
-			written, err = conn.Write(data[written:toWriteLeft])
+		for len(data) > 0 {
+			n, err := conn.Write(data)
 			if err != nil {
 				errChannel <- err
 				return
 			}
-			if written == toWriteLeft {
-				writeDone <- true
+			if n == 0 {
+				errChannel <- io.ErrNoProgress
 				return
 			}
-			toWriteLeft -= written
+			data = data[n:]
 		}
+		writeDone <- true
 	}()
 
 	select {

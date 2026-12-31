@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -25,7 +24,7 @@ func main() {
 	}
 
 	handler := MyCustomHandler{
-		Server:  "test",
+		Server:  "example.com:80", // all requests are sent to this server
 		Timeout: 1 * time.Second,
 		PropA:   "A",
 		PropB:   "B",
@@ -70,6 +69,7 @@ func (s MyCustomHandler) Refresh(ctx context.Context) {
 		panic("invalid request id")
 	}
 	tick := time.NewTicker(10 * time.Second)
+	defer tick.Stop()
 	for {
 		select {
 		case <-ctx.Done():
@@ -80,91 +80,28 @@ func (s MyCustomHandler) Refresh(ctx context.Context) {
 	}
 }
 
-const bufferSize = 10240
-
-type readDeadline interface {
-	SetReadDeadline(time.Time) error
-}
-type writeDeadline interface {
-	SetWriteDeadline(time.Time) error
-}
-
 func (s MyCustomHandler) ReadFromRemote(ctx context.Context, remote io.ReadCloser, client io.WriteCloser) error {
-	timeOut := time.Now().Add(s.Timeout)
-
-	ctx, cancel := context.WithDeadline(ctx, timeOut)
-	defer cancel()
-
-	if c, ok := client.(writeDeadline); ok {
-		if err := c.SetWriteDeadline(timeOut); err != nil {
-			return fmt.Errorf("could not set write deadline on client: %v", err)
-		}
-	}
-
-	if c, ok := remote.(readDeadline); ok {
-		if err := c.SetReadDeadline(timeOut); err != nil {
-			return fmt.Errorf("could not set read deadline on remote: %v", err)
-		}
-	}
-
 	reqID, ok := ctx.Value(requestIDKey).(string)
 	if !ok {
 		panic("invalid request id")
 	}
+	s.Log.Debugf("copying data to client for request %s", reqID)
 
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		default:
-			i, err := io.CopyN(client, remote, bufferSize)
-			if errors.Is(err, io.EOF) {
-				return nil
-			} else if err != nil {
-				return fmt.Errorf("ReadFromRemote: %w", err)
-			}
-			s.Log.Debugf("[socks] wrote %d bytes to client for request %s", i, reqID)
-		}
-	}
+	// use the copy logic including the idle timeout from the default handler,
+	// replace this with your own protocol if needed
+	return socks.DefaultHandler{Timeout: s.Timeout, Log: s.Log}.ReadFromRemote(ctx, remote, client)
 }
 
 func (s MyCustomHandler) ReadFromClient(ctx context.Context, client io.ReadCloser, remote io.WriteCloser) error {
-	timeOut := time.Now().Add(s.Timeout)
-
-	ctx, cancel := context.WithDeadline(ctx, timeOut)
-	defer cancel()
-
-	if c, ok := remote.(writeDeadline); ok {
-		if err := c.SetWriteDeadline(timeOut); err != nil {
-			return fmt.Errorf("could not set write deadline on remote: %v", err)
-		}
-	}
-
-	if c, ok := client.(readDeadline); ok {
-		if err := c.SetReadDeadline(timeOut); err != nil {
-			return fmt.Errorf("could not set read deadline on client: %v", err)
-		}
-	}
-
 	reqID, ok := ctx.Value(requestIDKey).(string)
 	if !ok {
 		panic("invalid request id")
 	}
+	s.Log.Debugf("copying data to remote for request %s", reqID)
 
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		default:
-			i, err := io.CopyN(remote, client, bufferSize)
-			if errors.Is(err, io.EOF) {
-				return nil
-			} else if err != nil {
-				return fmt.Errorf("ReadFromClient: %w", err)
-			}
-			s.Log.Debugf("[socks] wrote %d bytes to remote for request %s", i, reqID)
-		}
-	}
+	// use the copy logic including the idle timeout from the default handler,
+	// replace this with your own protocol if needed
+	return socks.DefaultHandler{Timeout: s.Timeout, Log: s.Log}.ReadFromClient(ctx, client, remote)
 }
 
 func (s MyCustomHandler) Close(ctx context.Context) error {
@@ -172,7 +109,7 @@ func (s MyCustomHandler) Close(ctx context.Context) error {
 	if !ok {
 		panic("invalid request id")
 	}
-	s.Log.Debugf("processed request %d", reqID)
+	s.Log.Debugf("processed request %s", reqID)
 
 	return nil
 }

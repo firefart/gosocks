@@ -3,6 +3,7 @@ package socks
 import (
 	"fmt"
 	"net"
+	"strconv"
 )
 
 // Header holds a Socks5 header
@@ -30,7 +31,7 @@ func (r Request) GetDestinationString() string {
 		return fmt.Sprintf("%s:%d", ip.String(), r.DestinationPort)
 	case RequestAddressTypeIPv6:
 		ip := net.IP(r.DestinationAddress)
-		return fmt.Sprintf("%s:%d", ip.String(), r.DestinationPort)
+		return net.JoinHostPort(ip.String(), strconv.Itoa(int(r.DestinationPort)))
 	default:
 		return fmt.Sprintf("Address type %d not implemented", r.AddressType)
 	}

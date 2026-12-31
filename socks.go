@@ -4,6 +4,7 @@ package socks
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -53,75 +54,78 @@ func (p *Proxy) socks(ctx context.Context, conn net.Conn) *Error {
 			p.Log.Errorf("error on close: %v", err)
 		}
 	}()
-	defer remote.Close()
+	closeConns := sync.OnceFunc(func() {
+		conn.Close()
+		remote.Close()
+	})
+	defer closeConns()
+	// unblock pending reads and writes when the proxy is terminated
+	stopAfterFunc := context.AfterFunc(ctx, closeConns)
+	defer stopAfterFunc()
 	p.Log.Infof("Connection established %s - %s", conn.RemoteAddr().String(), request.GetDestinationString())
 
-	err = p.handleRequestReply(ctx, conn, request)
-	if err != nil {
-		return err
+	// From here on errors are only logged and not returned: the client already
+	// got its reply, so an error reply would end up in the proxied data.
+	if err := p.handleRequestReply(ctx, conn, request); err != nil {
+		p.Log.Errorf("socks error: %v", err.Err)
+		return nil
 	}
 
 	p.Log.Debug("beginning of data copy")
 
-	wg := &sync.WaitGroup{}
-	errChannel1 := make(chan error, 1)
-	errChannel2 := make(chan error, 1)
 	ctx2, cancel := context.WithCancel(ctx)
 	defer cancel()
-	wg.Add(2)
-
-	go p.copyClientToRemote(ctx2, conn, remote, wg, errChannel1)
-	go p.copyRemoteToClient(ctx2, remote, conn, wg, errChannel2)
 	go p.Proxyhandler.Refresh(ctx2)
+
+	wg := &sync.WaitGroup{}
+	wg.Go(func() {
+		if err := p.Proxyhandler.ReadFromClient(ctx2, conn, remote); err != nil {
+			p.logCopyError("Client to Remote", err)
+		}
+		// The client sends no more data. The remote might still be answering,
+		// so only signal the end of the input.
+		p.closeWrite(remote)
+	})
+	wg.Go(func() {
+		if err := p.Proxyhandler.ReadFromRemote(ctx2, remote, conn); err != nil {
+			p.logCopyError("Remote to Client", err)
+			// the client can not get a complete answer anymore
+			closeConns()
+			return
+		}
+		p.closeWrite(conn)
+	})
 
 	p.Log.Debug("waiting for copy to finish")
 	wg.Wait()
-	// stop refreshing the connection
-	cancel()
-	if err := <-errChannel1; err != nil {
-		return NewError(RequestReplyHostUnreachable, err)
-	}
-	if err := <-errChannel2; err != nil {
-		return NewError(RequestReplyHostUnreachable, err)
-	}
 	p.Log.Debug("end of connection handling")
 
 	return nil
 }
 
-func (p *Proxy) copyClientToRemote(ctx context.Context, client io.ReadCloser, remote io.WriteCloser, wg *sync.WaitGroup, errChannel chan<- error) {
-	defer wg.Done()
-	defer close(errChannel)
-
-	select {
-	case <-p.Done:
-		errChannel <- nil
-		return
+// logCopyError logs errors that are part of the normal connection lifecycle
+// with a lower level
+func (p *Proxy) logCopyError(direction string, err error) {
+	switch {
+	case errors.Is(err, ErrIdleTimeout):
+		p.Log.Infof("closing copy from %s: %v", direction, err)
+	case errors.Is(err, net.ErrClosed), errors.Is(err, context.Canceled):
+		// closed by ourselves, the reason was already logged
+		p.Log.Debugf("copy from %s stopped: %v", direction, err)
 	default:
-		if err := p.Proxyhandler.ReadFromClient(ctx, client, remote); err != nil {
-			errChannel <- fmt.Errorf("error on copy from Client to Remote: %v", err)
-			return
-		}
-		errChannel <- nil
-		return
+		p.Log.Errorf("error on copy from %s: %v", direction, err)
 	}
 }
 
-func (p *Proxy) copyRemoteToClient(ctx context.Context, remote io.ReadCloser, client io.WriteCloser, wg *sync.WaitGroup, errChannel chan<- error) {
-	defer wg.Done()
-	defer close(errChannel)
-
-	select {
-	case <-p.Done:
-		errChannel <- nil
+// closeWrite signals the end of the data to the other side if the connection
+// supports closing only the write side.
+func (p *Proxy) closeWrite(conn io.Writer) {
+	c, ok := conn.(interface{ CloseWrite() error })
+	if !ok {
 		return
-	default:
-		if err := p.Proxyhandler.ReadFromRemote(ctx, remote, client); err != nil {
-			errChannel <- fmt.Errorf("error on copy from Remote to Client: %v", err)
-			return
-		}
-		errChannel <- nil
-		return
+	}
+	if err := c.CloseWrite(); err != nil {
+		p.Log.Debugf("could not close write side: %v", err)
 	}
 }
 
@@ -140,7 +144,7 @@ func (p *Proxy) socksErrorReply(ctx context.Context, conn io.ReadWriteCloser, re
 }
 
 func (p *Proxy) handleConnect(ctx context.Context, conn io.ReadWriteCloser) *Error {
-	buf, err := connectionRead(ctx, conn, p.Timeout)
+	buf, err := connectionRead(ctx, conn, p.Timeout, readHeader)
 	if err != nil {
 		return NewError(RequestReplyConnectionRefused, err)
 	}
@@ -177,7 +181,7 @@ func (p *Proxy) handleConnect(ctx context.Context, conn io.ReadWriteCloser) *Err
 }
 
 func (p *Proxy) handleRequest(ctx context.Context, conn io.ReadWriteCloser) (*Request, *Error) {
-	buf, err := connectionRead(ctx, conn, p.Timeout)
+	buf, err := connectionRead(ctx, conn, p.Timeout, readRequest)
 	if err != nil {
 		return nil, NewError(RequestReplyGeneralFailure, fmt.Errorf("error on ConnectionRead: %w", err))
 	}
